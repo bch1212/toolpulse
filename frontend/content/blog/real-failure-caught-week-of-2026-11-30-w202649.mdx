@@ -1,0 +1,358 @@
+---
+title: "Real failure caught: week of 2026-11-30"
+slug: "real-failure-caught-week-of-2026-11-30-w202649"
+date: "2026-11-30"
+description: "A controlled ToolPulse Python SDK drill showing that equivalent heterogeneous lists can produce different shape fingerprints when element order changes."
+category: "case-study"
+tags: ['case-study', 'real-failure']
+author: "ToolPulse"
+generatedBy: "content-engine v1"
+---
+
+No verified live customer incident was available for publication this week. This post documents a controlled local drill executed on November 30, 2026 against the ToolPulse Python SDK at repository commit `58733a15`. The drill used synthetic in-memory values, did not contact the production collector, and contained no customer data.
+
+The failure was deterministic: the current heterogeneous-list shape merger is order-dependent. Six permutations of the same three primitive types produced three fingerprints. Twenty-four permutations of the same four primitive types produced twelve fingerprints. Six permutations of the same three objects produced two fingerprints when one field was optional.
+
+A monitoring system can interpret those differences as schema drift even though only list order changed.
+
+## The setup
+
+ToolPulse fingerprints response structure rather than response values. For lists, the Python SDK extracts each element's shape and folds them together:
+
+```python
+if isinstance(obj, list):
+    if not obj:
+        return ["__empty__"]
+    merged = extract_shape(obj[0])
+    for item in obj[1:]:
+        merged = _merge_shapes(merged, extract_shape(item))
+    return [merged]
+```
+
+The intent is correct. Inspecting every element prevents the first item from hiding fields or types that appear later.
+
+The problem is in pairwise merging. Primitive type mismatches are represented like this:
+
+```python
+return ["union", sorted([str(a), str(b)])]
+```
+
+After the first mismatch, `a` is no longer a primitive shape such as `"int"`. It is a nested list representing a union. The next merge converts that structure to a string and inserts the string into another union.
+
+Optional object fields have a related issue:
+
+```python
+elif key in a:
+    merged[key] = ["optional", a[key]]
+else:
+    merged[key] = ["optional", b[key]]
+```
+
+If a later item contains the field again, the merger compares `["optional", "str"]` with `"str"` and creates a union between the optional marker and the value type. The result depends on which element arrived first.
+
+The drill enumerated all permutations for three cases:
+
+```python
+from itertools import permutations
+
+from toolpulse.schema_hash import extract_shape, fingerprint
+
+cases = {
+    "three primitive types": [1, "x", True],
+    "four primitive types": [1, "x", True, None],
+    "optional object field": [
+        {"id": 1},
+        {"id": 2, "extra": "x"},
+        {"id": 3, "extra": "y"},
+    ],
+}
+
+for name, values in cases.items():
+    fingerprints = {
+        fingerprint(list(order))
+        for order in permutations(values)
+    }
+    print(name, len(fingerprints))
+```
+
+The SDK's existing 18 Python tests passed before the drill. They included a two-object heterogeneous-list case, but not three-way unions, repeated optional fields, or permutation invariance.
+
+## The drift
+
+Measured output from the current implementation:
+
+```text
+three primitive types: permutations=6  current_fingerprints=3
+four primitive types:  permutations=24 current_fingerprints=12
+optional object field: permutations=6  current_fingerprints=2
+```
+
+For `[1, "x", True]`, one order produced this shape:
+
+```python
+[
+    [
+        "union",
+        ["['union', ['int', 'str']]", "bool"],
+    ]
+]
+```
+
+Another order produced:
+
+```python
+[
+    [
+        "union",
+        ["['union', ['bool', 'int']]", "str"],
+    ]
+]
+```
+
+Both arrays contain exactly one integer, one string, and one boolean. Their structural contract is the same. The different output records the history of the fold rather than the set of observed types.
+
+The optional-field case also diverged.
+
+Order A:
+
+```json
+[
+  {"id": 1},
+  {"id": 2, "extra": "x"},
+  {"id": 3, "extra": "y"}
+]
+```
+
+produced a nested union for `extra`:
+
+```python
+{
+    "extra": ["union", ["['optional', 'str']", "str"]],
+    "id": "int",
+}
+```
+
+Order B:
+
+```json
+[
+  {"id": 2, "extra": "x"},
+  {"id": 3, "extra": "y"},
+  {"id": 1}
+]
+```
+
+produced the expected optional marker:
+
+```python
+{
+    "extra": ["optional", "str"],
+    "id": "int",
+}
+```
+
+The values and field population were equivalent. Only order changed.
+
+## What broke
+
+A search API, retrieval system, or batch tool can return equivalent items in a different order on every call. Ranking ties, database query plans, pagination boundaries, concurrent fan-out, and provider sharding can all reorder results without changing the contract.
+
+If the response contains heterogeneous item types or optional fields, ToolPulse can emit a different fingerprint after a harmless reorder. Downstream effects can include:
+
+- false schema-drift events;
+- repeated alerts for the same compatible contract;
+- fragmented baseline counts across multiple fingerprints;
+- noisy field-level diffs containing implementation artifacts;
+- approved baselines that flip back on the next call;
+- reduced trust in genuine drift alerts.
+
+The impact is worst for high-volume tools because ordinary result-order variance supplies enough observations to cycle through several fingerprints quickly.
+
+This defect does not change the wrapped function's result. It changes monitoring classification. The application remains correct while the reliability signal becomes noisy.
+
+## What caught it
+
+The drill used metamorphic testing: transform the input in a way that should preserve the contract, then require the fingerprint to remain unchanged.
+
+For list shape aggregation, permutation is a contract-preserving transformation. The invariant is:
+
+```text
+fingerprint(items) == fingerprint(any_permutation(items))
+```
+
+Five observations isolated the problem:
+
+1. **Existing tests passed.** The common two-element case did not expose repeated merges.
+2. **Permutation enumeration failed.** More than one fingerprint appeared for the same multiset of element shapes.
+3. **Nested union strings appeared.** Structured shape nodes were converted to strings during later merges.
+4. **Optionality was not stable.** An optional field merged with a later present field became a union artifact.
+5. **An all-at-once aggregator removed the variance.** It produced one canonical shape for every tested permutation.
+
+A candidate aggregation strategy was tested locally without modifying the repository:
+
+```text
+three primitive types: permutations=6  corrected_shapes=1
+four primitive types:  permutations=24 corrected_shapes=1
+optional object field: permutations=6  corrected_shapes=1
+```
+
+## The fix
+
+The merge operation needs algebraic properties suitable for unordered observations:
+
+```text
+commutative: merge(a, b) == merge(b, a)
+associative: merge(merge(a, b), c) == merge(a, merge(b, c))
+idempotent:  merge(a, a) == a
+```
+
+The current fold is not associative because it embeds prior merge structure as a string.
+
+A safer implementation aggregates all element shapes at once.
+
+For primitive and mixed types:
+
+1. flatten existing union nodes;
+2. canonicalize each member as structured data;
+3. deduplicate members;
+4. sort by canonical representation;
+5. store one flat union.
+
+```python
+def canonical_union(shapes):
+    members = []
+    for shape in shapes:
+        if is_union(shape):
+            members.extend(shape[1])
+        else:
+            members.append(shape)
+
+    unique = {
+        canonical_json(member): member
+        for member in members
+    }
+    ordered = [unique[key] for key in sorted(unique)]
+    return ordered[0] if len(ordered) == 1 else ["union", ordered]
+```
+
+For objects:
+
+1. collect the union of keys across all elements;
+2. merge a key's value shapes only across elements where it exists;
+3. mark the merged value optional when its presence count is below the number of elements;
+4. apply optionality once, after value aggregation.
+
+```python
+def merge_objects(objects):
+    keys = sorted(set().union(*(obj.keys() for obj in objects)))
+    merged = {}
+
+    for key in keys:
+        present = [obj[key] for obj in objects if key in obj]
+        value_shape = merge_all(present)
+        merged[key] = (
+            value_shape
+            if len(present) == len(objects)
+            else ["optional", value_shape]
+        )
+
+    return merged
+```
+
+This separates two questions that the pairwise fold mixed together:
+
+- What types can the field contain?
+- Is the field present on every observed object?
+
+No production SDK change is claimed in this post. The repository should receive a reviewed patch, compatibility decision, and release process. Changing canonicalization can intentionally change existing fingerprints, so deployment needs a migration plan rather than an unannounced replacement.
+
+## Regression tests
+
+Example-based tests should remain, but the important new checks are invariants.
+
+```python
+from itertools import permutations
+
+
+def test_primitive_union_is_permutation_invariant():
+    values = [1, "x", True, None]
+    observed = {
+        fingerprint(list(order))
+        for order in permutations(values)
+    }
+    assert len(observed) == 1
+
+
+def test_optional_field_is_permutation_invariant():
+    values = [
+        {"id": 1},
+        {"id": 2, "extra": "x"},
+        {"id": 3, "extra": "y"},
+    ]
+    observed = {
+        fingerprint(list(order))
+        for order in permutations(values)
+    }
+    assert len(observed) == 1
+```
+
+Property-based testing can explore cases humans will not enumerate:
+
+```python
+@given(st.lists(json_values(), min_size=1, max_size=8))
+def test_list_shape_ignores_order(values):
+    assert fingerprint(values) == fingerprint(list(reversed(values)))
+```
+
+Add explicit checks for:
+
+- three or more primitive types;
+- nested unions;
+- optional fields appearing once, twice, or on every object;
+- nested optional objects;
+- empty and populated arrays;
+- duplicate shapes;
+- arrays of arrays;
+- `bool` versus `int` in Python;
+- Python and TypeScript parity for the same JSON fixtures.
+
+Cross-language parity matters because both SDKs should assign the same contract identifier to the same JSON response. A shared fixture corpus can prevent one implementation from fixing order dependence while the other keeps it.
+
+## Migration guardrails
+
+Correcting canonicalization can turn several old fingerprints into one new fingerprint. The deployment should distinguish a detector migration from provider drift.
+
+Useful options include:
+
+1. version the algorithm, such as `shape-v1` and `shape-v2`;
+2. compute both fingerprints during a bounded transition;
+3. suppress drift when `v1` differs but `v2` remains stable;
+4. rebuild baselines from retained shape trees when possible;
+5. expose the algorithm version in every event;
+6. retire the old fingerprint only after dashboards and alerts understand the new version.
+
+Do not silently replace the hash function and page every customer on rollout.
+
+## What this argues for
+
+### Fingerprint algorithms need algebraic tests
+
+Schema hashing is not only serialization code. Aggregation must obey invariants that match the semantics of the input. If list order is not part of the contract, the fingerprint must be permutation-invariant.
+
+### Keep shapes structured until canonical serialization
+
+Converting nested shape nodes to strings during merge loses type information and makes flattening difficult. Serialize only once, after the complete canonical tree exists.
+
+### Optionality and type unions are separate dimensions
+
+A field can be optional and, when present, accept multiple types. Encode those facts separately rather than creating unions between metadata markers and value types.
+
+### Monitoring defects can create false incidents
+
+The application did not fail in this drill. The detector did. Reliability tooling needs tests for false positives as seriously as it tests missed events.
+
+### Shared fixtures protect multi-language SDKs
+
+Python and TypeScript implementations should consume the same JSON cases and produce the same shape tree and fingerprint version. Product behavior should not depend on which SDK wrapped the tool.
+
+The controlled drill found a contract-preserving transformation that changed ToolPulse's contract identifier. The fix is not a longer cooldown or better alert deduplication. It is a canonical shape merger whose result depends on observed structure, not element order or merge history.
